@@ -1,6 +1,8 @@
 /* ============================================================
-   Live Try-On — real-time webcam virtual try-on
+   Live Try-On v2 — real-time webcam virtual try-on
    MediaPipe Pose Landmarker + quad-warp garment overlay
+   v2: robust AI init (GPU→CPU→fallback models), visible status,
+       hip synthesis for edge framing, auto-crop keying, aspect fit
    ============================================================ */
 
 const $ = (id) => document.getElementById(id);
@@ -16,11 +18,14 @@ function loadImage(src){
 
 /* ---------------- config ---------------- */
 const BUILTIN = [
-  { name:'Red T-Shirt',   src:'assets/tshirt-red.png',    key:'green', wf:1.45, lenF:0.16, srcTop:0.00 },
-  { name:'Navy Dress',    src:'assets/dress-navy.png',    key:'green', wf:1.12, lenF:0.55, srcTop:0.00 },
-  { name:'Yellow Hoodie', src:'assets/hoodie-yellow.png', key:'green', wf:1.55, lenF:0.24, srcTop:0.24 },
-  { name:'Striped Shirt', src:'assets/shirt-striped.png', key:'green', wf:1.55, lenF:0.18, srcTop:0.00 },
+  { name:'Red T-Shirt',   src:'assets/tshirt-red.png',    key:'green', wf:1.70, lenF:0.05, bwF:0.85, srcTop:0.00 },
+  { name:'Navy Dress',    src:'assets/dress-navy.png',    key:'green', wf:1.35, lenF:0.60, bwF:1.00, srcTop:0.00 },
+  { name:'Yellow Hoodie', src:'assets/hoodie-yellow.png', key:'green', wf:1.80, lenF:0.10, bwF:0.85, srcTop:0.24 },
+  { name:'Striped Shirt', src:'assets/shirt-striped.png', key:'green', wf:1.70, lenF:0.08, bwF:0.90, srcTop:0.00 },
 ];
+const MODEL_LITE = './vendor/pose_landmarker_lite.task';
+const MODEL_FULL = './vendor/pose_landmarker_full.task';
+const INIT_TIMEOUT_MS = 45000;
 
 const state = {
   garments: [], selected: 0,
@@ -34,34 +39,64 @@ const state = {
   started: false,
 };
 
+let poseState = 'idle';      // idle | loading | ready | error
+let lastErr = null;
+let visionMod = null, filesetRef = null;
+let activeModel = MODEL_LITE, gpuOn = true;
+let detectFails = 0, cpuSwitched = false, initTimer = null;
+
 const video = $('video'), view = $('view');
 const vctx  = view.getContext('2d');
 let lastTs = 0, prevT = performance.now();
-let visionMod = null, filesetRef = null, cpuFallback = false;
 
-/* ---------------- chroma keying ---------------- */
+/* ---------------- chroma keying + auto crop ---------------- */
+function cropToContent(c){
+  const w=c.width, h=c.height;
+  const x=c.getContext('2d',{willReadFrequently:true});
+  const d=x.getImageData(0,0,w,h).data;
+  let minx=w, miny=h, maxx=0, maxy=0, found=false;
+  for(let y=0;y<h;y++){
+    const row=y*w;
+    for(let xx=0;xx<w;xx++){
+      if(d[(row+xx)*4+3]>16){
+        found=true;
+        if(xx<minx)minx=xx; if(xx>maxx)maxx=xx;
+        if(y<miny)miny=y;   if(y>maxy)maxy=y;
+      }
+    }
+  }
+  if(!found || maxx-minx<10 || maxy-miny<10) return c;
+  const pad=Math.round(Math.max(4, 0.015*Math.max(maxx-minx, maxy-miny)));
+  minx=Math.max(0,minx-pad); miny=Math.max(0,miny-pad);
+  maxx=Math.min(w-1,maxx+pad); maxy=Math.min(h-1,maxy+pad);
+  const cw=maxx-minx+1, ch=maxy-miny+1;
+  if(cw===w && ch===h) return c;
+  const out=document.createElement('canvas'); out.width=cw; out.height=ch;
+  out.getContext('2d').drawImage(c, minx,miny,cw,ch, 0,0,cw,ch);
+  return out;
+}
 function keyGreen(img){
   const w = img.naturalWidth||img.width, h = img.naturalHeight||img.height;
   const c = document.createElement('canvas'); c.width=w; c.height=h;
-  const x = c.getContext('2d'); x.drawImage(img,0,0);
+  const x = c.getContext('2d',{willReadFrequently:true}); x.drawImage(img,0,0);
   const d = x.getImageData(0,0,w,h), p = d.data;
   for(let i=0;i<p.length;i+=4){
     const r=p[i], g=p[i+1], b=p[i+2];
-    const gn = g - Math.max(r,b);            // green dominance
+    const gn = g - Math.max(r,b);
     let a;
     if(gn <= 22) a = 255;
     else if(gn >= 65) a = 0;
     else a = 255*(1-(gn-22)/43);
-    if(a>0 && g>Math.max(r,b)) p[i+1]=Math.max(r,b);  // despill
+    if(a>0 && g>Math.max(r,b)) p[i+1]=Math.max(r,b);
     p[i+3]=a;
   }
   x.putImageData(d,0,0);
-  return c;
+  return cropToContent(c);
 }
 function keyWhite(img){
   const w = img.naturalWidth||img.width, h = img.naturalHeight||img.height;
   const c = document.createElement('canvas'); c.width=w; c.height=h;
-  const x = c.getContext('2d'); x.drawImage(img,0,0);
+  const x = c.getContext('2d',{willReadFrequently:true}); x.drawImage(img,0,0);
   const d = x.getImageData(0,0,w,h), p = d.data;
   for(let i=0;i<p.length;i+=4){
     const r=p[i], g=p[i+1], b=p[i+2];
@@ -72,11 +107,16 @@ function keyWhite(img){
     p[i+3]=a;
   }
   x.putImageData(d,0,0);
-  return c;
+  return cropToContent(c);
 }
 function srcOf(g){
   if(g.key==='green'){ g._green = g._green || keyGreen(g.original); return g._green; }
   if(state.whiteKey){ g._white = g._white || keyWhite(g.original); return g._white; }
+  if(g.key==='none' && !state.whiteKey && !g._checked){
+    g._checked=true;
+    const w=g.original.naturalWidth||g.original.width;
+    // if the upload has an alpha channel with real transparency, keep as-is
+  }
   return g.original;
 }
 const srcDims = s => s.tagName==='CANVAS' ? [s.width,s.height] : [s.naturalWidth,s.naturalHeight];
@@ -98,38 +138,84 @@ function setStatus(kind,text){
 let toastTimer;
 function toast(msg){
   const el=$('toast'); el.textContent=msg; el.classList.add('show');
-  clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),2800);
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),3200);
 }
 const hideOverlay = ()=> $('startOverlay').classList.add('hidden');
 const showOverlay = ()=> $('startOverlay').classList.remove('hidden');
 
-/* ---------------- pose model ---------------- */
+/* ---------------- pose model (hardened init) ---------------- */
 async function initPose(){
+  if(poseState==='loading') return;
+  poseState='loading';
   setStatus('load','Loading AI model…');
-  try{ visionMod = await import('./vendor/vision_bundle.mjs'); }
-  catch(e){ visionMod = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs'); }
-  try{ filesetRef = await visionMod.FilesetResolver.forVisionTasks('./vendor/wasm/'); }
-  catch(e){ filesetRef = await visionMod.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'); }
-  const mk = async (mode, delegate) => visionMod.PoseLandmarker.createFromOptions(filesetRef, {
-    baseOptions:{ modelAssetPath:'./vendor/pose_landmarker_full.task', delegate },
-    runningMode: mode, numPoses: 1,
-  });
-  try{ state.poseVIDEO = await mk('VIDEO','GPU'); }
-  catch(e){ state.poseVIDEO = await mk('VIDEO','CPU'); }
-  try{ state.poseIMAGE = await mk('IMAGE','GPU'); }
-  catch(e){ state.poseIMAGE = await mk('IMAGE','CPU'); }
-  if(!state.started) setStatus('ok','Ready — open camera');
-}
-async function videoPoseToCPU(){
-  if(cpuFallback || !visionMod || !filesetRef) return;
-  cpuFallback = true;
+  clearTimeout(initTimer);
+  initTimer=setTimeout(()=>{
+    if(poseState==='loading'){
+      poseState='error';
+      setStatus('err','AI load timed out — tap to retry');
+    }
+  }, INIT_TIMEOUT_MS);
+
   try{
-    state.poseVIDEO = await visionMod.PoseLandmarker.createFromOptions(filesetRef, {
-      baseOptions:{ modelAssetPath:'./vendor/pose_landmarker_full.task', delegate:'CPU' },
-      runningMode:'VIDEO', numPoses:1,
+    if(!visionMod){
+      try{ visionMod = await import('./vendor/vision_bundle.mjs'); }
+      catch(e){ visionMod = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs'); }
+    }
+    if(!filesetRef){
+      try{ filesetRef = await visionMod.FilesetResolver.forVisionTasks('./vendor/wasm/'); }
+      catch(e){ filesetRef = await visionMod.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'); }
+    }
+    const mk = (mode, delegate, model) => visionMod.PoseLandmarker.createFromOptions(filesetRef, {
+      baseOptions:{ modelAssetPath:model, delegate },
+      runningMode: mode, numPoses: 1,
     });
-    toast('Switched to compatibility mode');
-  }catch(e){}
+
+    // try: lite+GPU (fast) → lite+CPU → full+GPU → full+CPU
+    const attempts = [
+      [MODEL_LITE,'GPU'], [MODEL_LITE,'CPU'],
+      [MODEL_FULL,'GPU'], [MODEL_FULL,'CPU'],
+    ];
+    let v=null, err=null;
+    for(const [m,d] of attempts){
+      try{ v = await mk('VIDEO', d, m); activeModel=m; gpuOn=(d==='GPU'); break; }
+      catch(e){ err=e; }
+    }
+    if(!v) throw err || new Error('could not create pose landmarker');
+    state.poseVIDEO = v;
+    try{ state.poseIMAGE = await mk('IMAGE', gpuOn?'GPU':'CPU', activeModel); }
+    catch(e){ state.poseIMAGE = await mk('IMAGE','CPU', activeModel); }
+
+    clearTimeout(initTimer);
+    poseState='ready';
+    detectFails=0; cpuSwitched=false;
+    setStatus('ok', state.started ? 'Stand in frame…' : 'Ready — open camera');
+  }catch(e){
+    clearTimeout(initTimer);
+    poseState='error'; lastErr=e;
+    console.error('pose init failed:', e);
+    setStatus('err','AI failed — tap to retry');
+    toast('AI model failed: '+String(e && e.message || e).slice(0,90));
+  }
+}
+async function switchToCPU(){
+  if(cpuSwitched) return;
+  cpuSwitched=true;
+  try{
+    const mk = (mode) => visionMod.PoseLandmarker.createFromOptions(filesetRef, {
+      baseOptions:{ modelAssetPath:activeModel, delegate:'CPU' },
+      runningMode: mode, numPoses: 1,
+    });
+    state.poseVIDEO = await mk('VIDEO');
+    state.poseIMAGE = await mk('IMAGE');
+    gpuOn=false;
+    poseState='ready';
+    toast('Switched to CPU compatibility mode');
+  }catch(e){
+    lastErr=e;
+    poseState='error';
+    setStatus('err','AI error — tap to retry');
+    toast('AI error: '+String(e && e.message || e).slice(0,90));
+  }
 }
 
 /* ---------------- camera / photo ---------------- */
@@ -150,7 +236,8 @@ async function startCamera(){
   try{ await video.play(); }catch(e){}
   state.mode='camera'; state.started=true; state.dispQuad=null;
   hideOverlay();
-  setStatus('wait','Stand in frame…');
+  if(poseState==='ready') setStatus('wait','Stand in frame…');
+  else if(poseState==='loading') setStatus('load','Loading AI model…');
 }
 function stopCamera(){
   if(state.stream){ state.stream.getTracks().forEach(t=>t.stop()); state.stream=null; }
@@ -174,37 +261,77 @@ async function startPhotoMode(img){
   state.mode='photo'; state.started=true; state.dispQuad=null; state.alpha=0;
   fitPhotoCanvas();
   hideOverlay();
+  if(poseState!=='ready'){ toast('AI still loading…'); setStatus('load','Loading AI model…'); return; }
   setStatus('wait','Detecting person…');
-  if(!state.poseIMAGE){ toast('AI still loading…'); return; }
   try{
     const res = await state.poseIMAGE.detect(state.personImg);
     applyPose(res, mapPhoto, performance.now());
     if(state.dispQuad) setStatus('ok','Photo ready ✓');
     else { toast('No person found — try another photo'); setStatus('err','No person found'); }
-  }catch(e){ toast('Detection failed'); setStatus('err','Detection failed'); }
+  }catch(e){
+    lastErr=e;
+    toast('Detection failed: '+String(e && e.message || e).slice(0,80));
+    setStatus('err','Detection failed — tap to retry');
+  }
 }
 
 /* ---------------- pose → garment quad ---------------- */
 const mapVideo = p => ({ x:(1-p.x)*view.width, y:p.y*view.height });   // mirrored selfie view
 const mapPhoto = p => ({ x:p.x*view.width,     y:p.y*view.height });
 
+function reflectPt(p, o, d){                     // reflect p across line (o, unit d)
+  const px=p.x-o.x, py=p.y-o.y;
+  const dot=px*d.x+py*d.y;
+  return { x:o.x + 2*d.x*dot - px, y:o.y + 2*d.y*dot - py };
+}
 function computeQuad(lm, map){
-  const g = state.garments[state.selected] || {wf:1.3, lenF:0.15};
-  let LS=map(lm[11]), RS=map(lm[12]), LH=map(lm[23]), RH=map(lm[24]);
-  let sAx={x:RS.x-LS.x, y:RS.y-LS.y};
+  const g = state.garments[state.selected] || {wf:1.4, lenF:0.1, bwF:0.9};
+  const vis = i => !!(lm[i] && (lm[i].visibility==null || lm[i].visibility>0.30));
+  if(!vis(11) || !vis(12)) return null;          // need both shoulders
+
+  const LS=map(lm[11]), RS=map(lm[12]);
+  const sAx={x:RS.x-LS.x, y:RS.y-LS.y};
+  const W=Math.max(dist(LS,RS),1);
+  const sU=norm(sAx);
+  // torso direction ≈ perpendicular to shoulder line, pointing image-down
+  let perp=norm({x:-sAx.y, y:sAx.x});
+  if(perp.y<0) perp={x:-perp.x, y:-perp.y};
+
+  let LH,RH;
+  if(vis(23) && vis(24)){
+    LH=map(lm[23]); RH=map(lm[24]);
+  } else if(vis(23) || vis(24)){
+    const one = map(lm[vis(23)?23:24]);
+    const other = reflectPt(one, mid(LS,RS), sU);
+    if(vis(23)){ LH=one; RH=other; } else { RH=one; LH=other; }
+  } else {
+    // synthesize hips below shoulders (handles hips cropped at frame edge)
+    const sMid=mid(LS,RS);
+    const hipMid={x:sMid.x+perp.x*1.35*W, y:sMid.y+perp.y*1.35*W};
+    const half=0.42*W;
+    LH={x:hipMid.x-sU.x*half, y:hipMid.y-sU.y*half};
+    RH={x:hipMid.x+sU.x*half, y:hipMid.y+sU.y*half};
+  }
   let hAx={x:RH.x-LH.x, y:RH.y-LH.y};
   if(sAx.x*hAx.x + sAx.y*hAx.y < 0){ const t=LH; LH=RH; RH=t; hAx={x:-hAx.x,y:-hAx.y}; }
+
   const sMid=mid(LS,RS), hMid=mid(LH,RH);
-  const W=Math.max(dist(LS,RS),1);
-  const sU=norm(sAx), hU=norm(hAx);
+  const hU=norm(hAx);
+  const torsoLen=Math.max(dist(sMid,hMid), 0.9*W);
   const torso=norm({x:hMid.x-sMid.x, y:hMid.y-sMid.y});
-  const up={x:-torso.x, y:-torso.y};
-  const k = state.scale * g.wf;
-  const topOff = 0.08*W + state.offset*W;
-  const botOff = g.lenF*W + state.offset*W;
-  const topC={x:sMid.x+up.x*topOff, y:sMid.y+up.y*topOff};
-  const botC={x:hMid.x+torso.x*botOff, y:hMid.y+torso.y*botOff};
-  const hT=k*W/2, hB=k*W*0.9/2;
+
+  // size: width from fit factor; height from garment aspect (min = torso + hem)
+  const src = srcOf(g); const [sw,sh] = srcDims(src);
+  const destW = state.scale * g.wf * W;
+  const aspectH = destW * (sh/Math.max(sw,1)) * 0.95;
+  const minH = torsoLen + g.lenF*W;
+  const destH = clamp(Math.max(aspectH, minH), 0.8*W, 4*W);
+
+  const topOff = 0.06*W + state.offset*W;
+  const topC={x:sMid.x+(-torso.x)*topOff, y:sMid.y+(-torso.y)*topOff};
+  const botC={x:topC.x+torso.x*destH, y:topC.y+torso.y*destH};
+
+  const hT=destW/2, hB=destW*(g.bwF||0.9)/2;
   return [
     {x:topC.x-sU.x*hT, y:topC.y-sU.y*hT},   // TL
     {x:topC.x+sU.x*hT, y:topC.y+sU.y*hT},   // TR
@@ -215,9 +342,8 @@ function computeQuad(lm, map){
 function applyPose(res, map, t){
   const lm = res && res.landmarks && res.landmarks[0];
   if(!lm) return;
-  const ok = [11,12,23,24].every(i => (lm[i].visibility==null ? 1 : lm[i].visibility) > 0.35);
-  if(!ok) return;
   const target = computeQuad(lm, map);
+  if(!target) return;
   state.dispQuad = state.dispQuad
     ? state.dispQuad.map((p,i)=>({x:lerp(p.x,target[i].x,0.4), y:lerp(p.y,target[i].y,0.4)}))
     : target;
@@ -312,19 +438,30 @@ function loop(){
   const now=performance.now();
   const dt=Math.min(0.1,(now-prevT)/1000); prevT=now;
 
-  if(state.mode==='camera' && state.poseVIDEO && video.readyState>=2 && video.videoWidth){
+  if(state.mode==='camera' && poseState==='ready' && state.poseVIDEO
+     && video.readyState>=2 && video.videoWidth){
     lastTs=Math.max(now,lastTs+1);
     let res=null;
-    try{ res=state.poseVIDEO.detectForVideo(video,lastTs); }
-    catch(e){ videoPoseToCPU(); }
+    try{
+      res=state.poseVIDEO.detectForVideo(video,lastTs);
+      detectFails=0;
+    }catch(e){
+      detectFails++;
+      lastErr=e;
+      if(detectFails===1) console.warn('detectForVideo error:', e);
+      if(detectFails>=3 && !cpuSwitched) switchToCPU();
+    }
     if(res) applyPose(res,mapVideo,now);
   }
 
   const seen = state.mode==='photo' ? !!state.dispQuad : (now-state.lastPoseT)<450;
   state.alpha = clamp(state.alpha + (seen? dt/0.15 : -dt/0.5), 0, 1);
 
+  // status: AI state takes priority, then tracking state
   if(state.started){
-    if(state.alpha>0.5) setStatus('ok', state.mode==='photo' ? 'Photo ready ✓' : 'Tracking ✓');
+    if(poseState==='loading') setStatus('load','Loading AI model…');
+    else if(poseState==='error'){ /* keep error text (tap to retry) */ }
+    else if(state.alpha>0.5) setStatus('ok', state.mode==='photo' ? 'Photo ready ✓' : 'Tracking ✓');
     else if(state.mode==='camera') setStatus('wait','Stand in frame…');
   }
   drawFrame();
@@ -360,11 +497,11 @@ function addGarment(file){
     URL.revokeObjectURL(url);
     state.garments.push({
       name:file.name.replace(/\.[^.]+$/,'').slice(0,24) || 'Custom',
-      original:img, key:'none', wf:1.3, lenF:0.16, srcTop:0,
+      original:img, key:'none', wf:1.4, lenF:0.10, bwF:0.9, srcTop:0,
     });
     renderThumbs();
     selectGarment(state.garments.length-1);
-    toast('Garment added — tip: use a white bg + tick “Remove white bg”');
+    toast('Garment added — white bg? tick “Remove white bg”');
   }).catch(()=>toast('Could not load that image'));
 }
 
@@ -415,6 +552,11 @@ $('shareModal').onclick    = e=>{ if(e.target===$('shareModal')) $('shareModal')
 $('copyLink').onclick      = ()=>copyText($('shareLink').value);
 $('copyEmbed').onclick     = ()=>copyText($('embedCode').value);
 
+// tap status pill to retry AI when in error state
+$('status').onclick = ()=>{
+  if(poseState==='error'){ initPose(); }
+};
+
 $('fileGarment').onchange = e=>{ addGarment(e.target.files[0]); e.target.value=''; };
 $('filePerson').onchange  = e=>{
   const f=e.target.files[0]; e.target.value='';
@@ -457,14 +599,22 @@ window.addEventListener('keydown',e=>{
     setStatus('err','Outfit images failed to load');
   }
   renderThumbs();
-  selectGarment(clamp(want,0,state.garments.length-1));
-  if(!state.started) setStatus('load','Loading AI model…');
+  selectGarment(clamp(want,0,Math.max(state.garments.length-1,0)));
 
-  initPose().catch(e=>{
-    console.error(e);
-    setStatus('err','AI model failed to load');
-    toast('AI model failed — check your connection');
-  });
+  initPose();   // async; status handled inside
+
+  // debug handle (for support: paste window.__tryon.report())
+  window.__tryon = {
+    get poseState(){ return poseState; },
+    get lastError(){ return lastErr && (lastErr.message||String(lastErr)); },
+    get model(){ return activeModel + (gpuOn?' +GPU':' +CPU'); },
+    get tracking(){ return state.alpha>0.5; },
+    report(){ return JSON.stringify({
+      poseState, model:activeModel+(gpuOn?' GPU':' CPU'),
+      tracking:this.tracking, mode:state.started?state.mode:'not-started',
+      lastError:this.lastError, ua:navigator.userAgent.slice(0,80)
+    }); }
+  };
 
   loop();
 })();

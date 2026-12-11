@@ -139,3 +139,9 @@ textarea{width:100%;margin-top:7px;background:#0d0d16;border:1px solid var(--lin
   #btnSnapshot{display:none}
   .status{display:none}
 }
+
+/* v2: status pill = retry button when AI in error state */
+.status.err{cursor:pointer;color:#ffc9c9}
+.status.err:hover{background:rgba(255,107,107,.15);border-color:rgba(255,107,107,.4)}
+.status{cursor:default}
+.status.ok, .status.load{cursor:default}
