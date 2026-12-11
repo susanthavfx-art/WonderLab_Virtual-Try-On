@@ -1,8 +1,7 @@
 /* ============================================================
-   Live Try-On v2 — real-time webcam virtual try-on
+   Live Try-On v3 — webcam overlay + Decart Lucy VTON live AI
    MediaPipe Pose Landmarker + quad-warp garment overlay
-   v2: robust AI init (GPU→CPU→fallback models), visible status,
-       hip synthesis for edge framing, auto-crop keying, aspect fit
+   + real-time generative try-on via Decart Realtime API
    ============================================================ */
 
 const $ = (id) => document.getElementById(id);
@@ -26,20 +25,21 @@ const BUILTIN = [
 const MODEL_LITE = './vendor/pose_landmarker_lite.task';
 const MODEL_FULL = './vendor/pose_landmarker_full.task';
 const INIT_TIMEOUT_MS = 45000;
+const DECART_COST_PER_SEC = 0.02;   // realtime standard, 720p
 
 const state = {
   garments: [], selected: 0,
-  mode: 'idle',              // idle | camera | photo
+  mode: 'idle',
   stream: null, facing: 'user',
   personImg: null,
   poseVIDEO: null, poseIMAGE: null,
-  dispQuad: null,            // smoothed dest quad [TL,TR,BR,BL]
+  dispQuad: null,
   alpha: 0, lastPoseT: 0,
   scale: 1, offset: 0, whiteKey: false,
   started: false,
 };
 
-let poseState = 'idle';      // idle | loading | ready | error
+let poseState = 'idle';
 let lastErr = null;
 let visionMod = null, filesetRef = null;
 let activeModel = MODEL_LITE, gpuOn = true;
@@ -112,11 +112,6 @@ function keyWhite(img){
 function srcOf(g){
   if(g.key==='green'){ g._green = g._green || keyGreen(g.original); return g._green; }
   if(state.whiteKey){ g._white = g._white || keyWhite(g.original); return g._white; }
-  if(g.key==='none' && !state.whiteKey && !g._checked){
-    g._checked=true;
-    const w=g.original.naturalWidth||g.original.width;
-    // if the upload has an alpha channel with real transparency, keep as-is
-  }
   return g.original;
 }
 const srcDims = s => s.tagName==='CANVAS' ? [s.width,s.height] : [s.naturalWidth,s.naturalHeight];
@@ -138,10 +133,18 @@ function setStatus(kind,text){
 let toastTimer;
 function toast(msg){
   const el=$('toast'); el.textContent=msg; el.classList.add('show');
-  clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),3200);
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),3600);
 }
 const hideOverlay = ()=> $('startOverlay').classList.add('hidden');
 const showOverlay = ()=> $('startOverlay').classList.remove('hidden');
+function refreshBaseStatus(){
+  if(poseState==='loading'){ setStatus('load','Loading AI model…'); return; }
+  if(poseState==='error'){ return; }
+  if(state.started){
+    if(state.mode==='photo') setStatus(state.dispQuad?'ok':'wait', state.dispQuad?'Photo ready ✓':'Detecting person…');
+    else setStatus(state.alpha>0.5?'ok':'wait', state.alpha>0.5?'Tracking ✓':'Stand in frame…');
+  } else setStatus('ok','Ready — open camera');
+}
 
 /* ---------------- pose model (hardened init) ---------------- */
 async function initPose(){
@@ -155,7 +158,6 @@ async function initPose(){
       setStatus('err','AI load timed out — tap to retry');
     }
   }, INIT_TIMEOUT_MS);
-
   try{
     if(!visionMod){
       try{ visionMod = await import('./vendor/vision_bundle.mjs'); }
@@ -169,12 +171,7 @@ async function initPose(){
       baseOptions:{ modelAssetPath:model, delegate },
       runningMode: mode, numPoses: 1,
     });
-
-    // try: lite+GPU (fast) → lite+CPU → full+GPU → full+CPU
-    const attempts = [
-      [MODEL_LITE,'GPU'], [MODEL_LITE,'CPU'],
-      [MODEL_FULL,'GPU'], [MODEL_FULL,'CPU'],
-    ];
+    const attempts = [[MODEL_LITE,'GPU'],[MODEL_LITE,'CPU'],[MODEL_FULL,'GPU'],[MODEL_FULL,'CPU']];
     let v=null, err=null;
     for(const [m,d] of attempts){
       try{ v = await mk('VIDEO', d, m); activeModel=m; gpuOn=(d==='GPU'); break; }
@@ -184,7 +181,6 @@ async function initPose(){
     state.poseVIDEO = v;
     try{ state.poseIMAGE = await mk('IMAGE', gpuOn?'GPU':'CPU', activeModel); }
     catch(e){ state.poseIMAGE = await mk('IMAGE','CPU', activeModel); }
-
     clearTimeout(initTimer);
     poseState='ready';
     detectFails=0; cpuSwitched=false;
@@ -276,10 +272,10 @@ async function startPhotoMode(img){
 }
 
 /* ---------------- pose → garment quad ---------------- */
-const mapVideo = p => ({ x:(1-p.x)*view.width, y:p.y*view.height });   // mirrored selfie view
+const mapVideo = p => ({ x:(1-p.x)*view.width, y:p.y*view.height });
 const mapPhoto = p => ({ x:p.x*view.width,     y:p.y*view.height });
 
-function reflectPt(p, o, d){                     // reflect p across line (o, unit d)
+function reflectPt(p, o, d){
   const px=p.x-o.x, py=p.y-o.y;
   const dot=px*d.x+py*d.y;
   return { x:o.x + 2*d.x*dot - px, y:o.y + 2*d.y*dot - py };
@@ -287,13 +283,12 @@ function reflectPt(p, o, d){                     // reflect p across line (o, un
 function computeQuad(lm, map){
   const g = state.garments[state.selected] || {wf:1.4, lenF:0.1, bwF:0.9};
   const vis = i => !!(lm[i] && (lm[i].visibility==null || lm[i].visibility>0.30));
-  if(!vis(11) || !vis(12)) return null;          // need both shoulders
+  if(!vis(11) || !vis(12)) return null;
 
   const LS=map(lm[11]), RS=map(lm[12]);
   const sAx={x:RS.x-LS.x, y:RS.y-LS.y};
   const W=Math.max(dist(LS,RS),1);
   const sU=norm(sAx);
-  // torso direction ≈ perpendicular to shoulder line, pointing image-down
   let perp=norm({x:-sAx.y, y:sAx.x});
   if(perp.y<0) perp={x:-perp.x, y:-perp.y};
 
@@ -305,7 +300,6 @@ function computeQuad(lm, map){
     const other = reflectPt(one, mid(LS,RS), sU);
     if(vis(23)){ LH=one; RH=other; } else { RH=one; LH=other; }
   } else {
-    // synthesize hips below shoulders (handles hips cropped at frame edge)
     const sMid=mid(LS,RS);
     const hipMid={x:sMid.x+perp.x*1.35*W, y:sMid.y+perp.y*1.35*W};
     const half=0.42*W;
@@ -320,7 +314,6 @@ function computeQuad(lm, map){
   const torsoLen=Math.max(dist(sMid,hMid), 0.9*W);
   const torso=norm({x:hMid.x-sMid.x, y:hMid.y-sMid.y});
 
-  // size: width from fit factor; height from garment aspect (min = torso + hem)
   const src = srcOf(g); const [sw,sh] = srcDims(src);
   const destW = state.scale * g.wf * W;
   const aspectH = destW * (sh/Math.max(sw,1)) * 0.95;
@@ -333,10 +326,10 @@ function computeQuad(lm, map){
 
   const hT=destW/2, hB=destW*(g.bwF||0.9)/2;
   return [
-    {x:topC.x-sU.x*hT, y:topC.y-sU.y*hT},   // TL
-    {x:topC.x+sU.x*hT, y:topC.y+sU.y*hT},   // TR
-    {x:botC.x+hU.x*hB, y:botC.y+hU.y*hB},   // BR
-    {x:botC.x-hU.x*hB, y:botC.y-hU.y*hB},   // BL
+    {x:topC.x-sU.x*hT, y:topC.y-sU.y*hT},
+    {x:topC.x+sU.x*hT, y:topC.y+sU.y*hT},
+    {x:botC.x+hU.x*hB, y:botC.y+hU.y*hB},
+    {x:botC.x-hU.x*hB, y:botC.y-hU.y*hB},
   ];
 }
 function applyPose(res, map, t){
@@ -438,7 +431,7 @@ function loop(){
   const now=performance.now();
   const dt=Math.min(0.1,(now-prevT)/1000); prevT=now;
 
-  if(state.mode==='camera' && poseState==='ready' && state.poseVIDEO
+  if(!DECART.active && state.mode==='camera' && poseState==='ready' && state.poseVIDEO
      && video.readyState>=2 && video.videoWidth){
     lastTs=Math.max(now,lastTs+1);
     let res=null;
@@ -457,14 +450,197 @@ function loop(){
   const seen = state.mode==='photo' ? !!state.dispQuad : (now-state.lastPoseT)<450;
   state.alpha = clamp(state.alpha + (seen? dt/0.15 : -dt/0.5), 0, 1);
 
-  // status: AI state takes priority, then tracking state
-  if(state.started){
+  if(state.started && !DECART.active){
     if(poseState==='loading') setStatus('load','Loading AI model…');
-    else if(poseState==='error'){ /* keep error text (tap to retry) */ }
+    else if(poseState==='error'){ /* keep */ }
     else if(state.alpha>0.5) setStatus('ok', state.mode==='photo' ? 'Photo ready ✓' : 'Tracking ✓');
     else if(state.mode==='camera') setStatus('wait','Stand in frame…');
   }
   drawFrame();
+}
+
+/* ============================================================
+   ⚡ Live AI — Decart Lucy VTON real-time try-on
+   ============================================================ */
+const DECART = {
+  key:   localStorage.getItem('decart_api_key') || '',
+  limit: parseInt(localStorage.getItem('decart_limit') || '30', 10),
+  sdk: null, client: null, rt: null, stream: null,
+  active: false, connecting: false,
+  startedAt: 0, timer: null, sentIdx: -1,
+};
+
+function updateKeyUI(){
+  const el = $('aiKeyStatus');
+  if(DECART.key){
+    const k = DECART.key;
+    el.textContent = '🔑 ' + (k.length>12 ? k.slice(0,7)+'…'+k.slice(-4) : 'key saved');
+    el.classList.add('set');
+  } else {
+    el.textContent = '🔑 No API key set';
+    el.classList.remove('set');
+  }
+  $('btnLiveAI').classList.toggle('active', DECART.active);
+  $('btnLiveAI').textContent = DECART.active ? '■ Stop Live AI' : '⚡ Live AI Try-On';
+}
+async function loadDecartSDK(){
+  if(DECART.sdk) return DECART.sdk;
+  try { DECART.sdk = await import('https://esm.sh/@decartai/sdk'); }
+  catch(e){ DECART.sdk = await import('https://cdn.jsdelivr.net/npm/@decartai/sdk/+esm'); }
+  return DECART.sdk;
+}
+function garmentPrompt(g){
+  const n = ((g && g.name) || '').toLowerCase();
+  if(n.includes('dress')) return 'Replace the person\'s current outfit with this dress, worn naturally with realistic fabric drape and fit';
+  if(n.includes('hoodie')) return 'Replace the person\'s current top with this hoodie, worn naturally';
+  return 'Replace the person\'s current top with this garment, worn naturally with realistic fabric';
+}
+async function prepGarmentBlob(g){
+  const s = srcOf(g);
+  const [w,h] = srcDims(s);
+  const W = Math.max(w, 512), H = Math.max(h, 512);
+  const c = document.createElement('canvas'); c.width=W; c.height=H;
+  const x = c.getContext('2d');
+  x.fillStyle = '#ffffff'; x.fillRect(0,0,W,H);
+  x.drawImage(s, Math.round((W-w)/2), Math.round((H-h)/2));
+  return new Promise(res => c.toBlob(res, 'image/png'));
+}
+async function fetchBalance(){
+  try{
+    const r = await fetch('https://api.decart.ai/v1/credits', { headers:{ 'x-api-key': DECART.key }});
+    if(!r.ok) return null;
+    const txt = (await r.text()).trim();
+    try{
+      const j = JSON.parse(txt);
+      if(typeof j === 'number') return j;
+      return j.credits ?? j.balance ?? j.remaining ?? j.amount ?? null;
+    }catch{ const n = parseFloat(txt); return Number.isFinite(n) ? n : null; }
+  }catch(e){ return null; }
+}
+function openAIModal(){
+  $('aiKeyInput').value = DECART.key;
+  $('aiLimit').value = String(DECART.limit);
+  $('aiModal').hidden = false;
+  if(DECART.key){
+    $('aiBalance').textContent = 'Balance: checking…';
+    fetchBalance().then(b=>{
+      $('aiBalance').textContent = b==null ? 'Balance: unavailable (check key/CORS)'
+        : 'Balance: '+b+' credits  (≈$'+(b/100).toFixed(2)+')';
+    });
+  } else $('aiBalance').textContent = 'Balance: —';
+}
+function updateHud(){
+  const el = (Date.now()-DECART.startedAt)/1000;
+  $('aiHudTime').textContent = el.toFixed(1)+'s / '+DECART.limit+'s';
+  $('aiHudCost').textContent = '$'+(el*DECART_COST_PER_SEC).toFixed(2);
+  if(el >= DECART.limit) endLiveAI('limit');
+}
+async function sendGarmentToAI(idx){
+  if(!DECART.rt) return;
+  const g = state.garments[idx];
+  if(!g) return;
+  try{
+    const blob = await prepGarmentBlob(g);
+    await DECART.rt.setImage(blob, { prompt: garmentPrompt(g), enhance: true });
+    DECART.sentIdx = idx;
+    toast('⚡ Outfit applied in Live AI: '+g.name);
+  }catch(e){
+    console.warn('setImage failed', e);
+    toast('Could not send garment: '+String(e && e.message || e).slice(0,70));
+  }
+}
+async function startLiveAI(){
+  if(DECART.active || DECART.connecting) return;
+  if(!DECART.key){ openAIModal(); toast('Add your Decart API key first (free credits inside)'); return; }
+  DECART.connecting = true;
+  updateKeyUI();
+  stopCamera();
+  hideOverlay();
+  setStatus('load','Connecting Live AI…');
+  let sdk;
+  try{
+    sdk = await loadDecartSDK();
+  }catch(e){
+    DECART.connecting=false; updateKeyUI();
+    toast('SDK failed to load — check connection');
+    if(state.started) startCamera();
+    return;
+  }
+  try{
+    const model = sdk.models.realtime('lucy-vton-latest');
+    DECART.stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:'user', frameRate: model.fps || 25, width: model.width || 1280, height: model.height || 720 },
+      audio:false,
+    });
+    DECART.client = sdk.createDecartClient({ apiKey: DECART.key });
+    const g0 = state.garments[state.selected];
+    DECART.rt = await DECART.client.realtime.connect(DECART.stream, {
+      model, mirror:'auto',
+      initialState:{ prompt:{ text: garmentPrompt(g0), enhance:true } },
+      onRemoteStream:(rs)=>{
+        const v = $('aiOut');
+        v.srcObject = rs;
+        v.classList.add('show');
+        v.play().catch(()=>{});
+        $('aiHud').classList.add('show');
+      },
+      onDisconnect:(reason)=>{
+        if(DECART.active) endLiveAI('disconnect:'+reason);
+      },
+      onError:(err)=>{
+        console.warn('Live AI error:', err);
+        if(!DECART.active) toast('Live AI: '+String(err && err.message || err).slice(0,90));
+      },
+    });
+    // push current garment
+    if(g0){
+      const blob = await prepGarmentBlob(g0);
+      try{ await DECART.rt.setImage(blob, { prompt: garmentPrompt(g0), enhance:true }); DECART.sentIdx = state.selected; }
+      catch(e){ console.warn('initial setImage failed', e); }
+    }
+    DECART.connecting = false;
+    DECART.active = true;
+    DECART.startedAt = Date.now();
+    clearInterval(DECART.timer);
+    DECART.timer = setInterval(updateHud, 250);
+    updateHud();
+    setStatus('ok','⚡ Live AI active');
+    toast('⚡ Live AI connected — you are wearing it in real time!');
+  }catch(e){
+    console.error('Live AI connect failed:', e);
+    DECART.connecting = false;
+    cleanupLiveAI();
+    const msg = String(e && e.message || e);
+    if(/401|403|unauthor|api.?key|forbidden|auth/i.test(msg)) toast('API key rejected — double-check your key');
+    else toast('Live AI failed: '+msg.slice(0,100));
+    curStatus='';
+    refreshBaseStatus();
+    if(state.started) startCamera();
+    else showOverlay();
+  }
+}
+function cleanupLiveAI(){
+  clearInterval(DECART.timer); DECART.timer=null;
+  try{ DECART.rt && DECART.rt.disconnect(); }catch(e){}
+  try{ DECART.stream && DECART.stream.getTracks().forEach(t=>t.stop()); }catch(e){}
+  const v=$('aiOut'); try{ v.pause(); }catch(e){} v.srcObject=null; v.classList.remove('show');
+  $('aiHud').classList.remove('show');
+  DECART.active=false; DECART.rt=null; DECART.stream=null;
+  DECART.startedAt=0; DECART.sentIdx=-1;
+  updateKeyUI();
+}
+function endLiveAI(reason){
+  if(!DECART.active && !DECART.connecting) return;
+  const el = DECART.startedAt ? (Date.now()-DECART.startedAt)/1000 : 0;
+  cleanupLiveAI();
+  if(el > 0.4){
+    toast('⚡ Live AI stopped — '+el.toFixed(1)+'s used · $'+(el*DECART_COST_PER_SEC).toFixed(2)+
+      (reason==='limit' ? ' (session limit)' : ''));
+  }
+  curStatus='';
+  refreshBaseStatus();
+  if(state.started) startCamera();
+  else showOverlay();
 }
 
 /* ---------------- outfits rail ---------------- */
@@ -489,6 +665,8 @@ function selectGarment(i){
   if(i<0||i>=state.garments.length) return;
   state.selected=i;
   [...$('thumbs').children].forEach((el,idx)=>el.classList.toggle('active',idx===i));
+  // live AI: push new garment without reconnecting
+  if(DECART.active && DECART.rt && DECART.sentIdx!==i) sendGarmentToAI(i);
 }
 function addGarment(file){
   if(!file) return;
@@ -507,7 +685,12 @@ function addGarment(file){
 
 /* ---------------- snapshot / share ---------------- */
 function doSnapshot(){
-  view.toBlob(b=>{
+  const capture = (DECART.active && $('aiOut').videoWidth) ? $('aiOut') : view;
+  const c=document.createElement('canvas');
+  c.width = capture.videoWidth || capture.width;
+  c.height = capture.videoHeight || capture.height;
+  c.getContext('2d').drawImage(capture,0,0,c.width,c.height);
+  c.toBlob(b=>{
     if(!b) return;
     const a=document.createElement('a');
     a.href=URL.createObjectURL(b); a.download='live-tryon.png'; a.click();
@@ -542,8 +725,8 @@ function openShare(){
 $('btnStartCam').onclick   = ()=>startCamera();
 $('btnStartPhoto').onclick = ()=>{ if(state.personImg) startPhotoMode(); else $('filePerson').click(); };
 $('btnFull').onclick       = ()=>window.open(location.href,'_blank','noopener');
-$('btnCamMode').onclick    = ()=>{ if(state.mode==='camera'){toast('Camera already on');return;} startCamera(); };
-$('btnPhotoMode').onclick  = ()=>{ if(state.personImg) startPhotoMode(); else $('filePerson').click(); };
+$('btnCamMode').onclick    = ()=>{ if(DECART.active){toast('Stop Live AI first');return;} if(state.mode==='camera'){toast('Camera already on');return;} startCamera(); };
+$('btnPhotoMode').onclick  = ()=>{ if(DECART.active){toast('Stop Live AI first');return;} if(state.personImg) startPhotoMode(); else $('filePerson').click(); };
 $('btnFlip').onclick       = flipCamera;
 $('btnSnapshot').onclick   = doSnapshot;
 $('btnShare').onclick      = openShare;
@@ -551,10 +734,34 @@ $('shareClose').onclick    = ()=>{$('shareModal').hidden=true;};
 $('shareModal').onclick    = e=>{ if(e.target===$('shareModal')) $('shareModal').hidden=true; };
 $('copyLink').onclick      = ()=>copyText($('shareLink').value);
 $('copyEmbed').onclick     = ()=>copyText($('embedCode').value);
+$('status').onclick        = ()=>{ if(poseState==='error') initPose(); };
 
-// tap status pill to retry AI when in error state
-$('status').onclick = ()=>{
-  if(poseState==='error'){ initPose(); }
+// Live AI events
+$('btnLiveAI').onclick  = ()=>{ DECART.active ? endLiveAI('user') : startLiveAI(); };
+$('btnStopAI').onclick  = ()=>endLiveAI('user');
+$('aiKeyStatus').onclick = openAIModal;
+$('aiClose').onclick    = ()=>{$('aiModal').hidden=true;};
+$('aiModal').onclick    = e=>{ if(e.target===$('aiModal')) $('aiModal').hidden=true; };
+$('aiKeySave').onclick  = ()=>{
+  const v = $('aiKeyInput').value.trim();
+  if(!v){ toast('Paste a key first'); return; }
+  DECART.key = v;
+  localStorage.setItem('decart_api_key', v);
+  updateKeyUI();
+  toast('Key saved (stored in this browser only)');
+  openAIModal();
+};
+$('aiKeyClear').onclick = ()=>{
+  DECART.key='';
+  localStorage.removeItem('decart_api_key');
+  updateKeyUI();
+  $('aiKeyInput').value='';
+  $('aiBalance').textContent='Balance: —';
+  toast('Key removed');
+};
+$('aiLimit').onchange = e=>{
+  DECART.limit = parseInt(e.target.value,10)||30;
+  localStorage.setItem('decart_limit', String(DECART.limit));
 };
 
 $('fileGarment').onchange = e=>{ addGarment(e.target.files[0]); e.target.value=''; };
@@ -579,9 +786,10 @@ $('whiteKey').onchange = e=>{
   toast(state.whiteKey?'White background removal ON':'Background removal OFF');
 };
 window.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ $('shareModal').hidden=true; $('aiModal').hidden=true; }
   const n=parseInt(e.key,10);
   if(n>=1 && n<=state.garments.length && !e.metaKey && !e.ctrlKey) selectGarment(n-1);
-  if(e.key==='s' && !e.metaKey && !e.ctrlKey && state.started) doSnapshot();
+  if(e.key==='s' && !e.metaKey && !e.ctrlKey && state.started && !DECART.active) doSnapshot();
 });
 
 /* ---------------- init ---------------- */
@@ -600,18 +808,20 @@ window.addEventListener('keydown',e=>{
   }
   renderThumbs();
   selectGarment(clamp(want,0,Math.max(state.garments.length-1,0)));
+  updateKeyUI();
 
-  initPose();   // async; status handled inside
+  initPose();
 
-  // debug handle (for support: paste window.__tryon.report())
   window.__tryon = {
     get poseState(){ return poseState; },
     get lastError(){ return lastErr && (lastErr.message||String(lastErr)); },
     get model(){ return activeModel + (gpuOn?' +GPU':' +CPU'); },
     get tracking(){ return state.alpha>0.5; },
+    get liveAI(){ return DECART.active; },
     report(){ return JSON.stringify({
       poseState, model:activeModel+(gpuOn?' GPU':' CPU'),
       tracking:this.tracking, mode:state.started?state.mode:'not-started',
+      liveAI:DECART.active, hasKey:!!DECART.key,
       lastError:this.lastError, ua:navigator.userAgent.slice(0,80)
     }); }
   };

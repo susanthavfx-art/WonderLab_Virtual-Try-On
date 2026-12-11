@@ -21,6 +21,14 @@
     <div class="stage" id="stage">
       <video id="video" playsinline muted autoplay></video>
       <canvas id="view" width="1280" height="720"></canvas>
+      <video id="aiOut" playsinline autoplay muted></video>
+
+      <div class="ai-hud" id="aiHud">
+        <span class="ai-pill live">⚡ LIVE AI</span>
+        <span class="ai-pill" id="aiHudTime">0.0s</span>
+        <span class="ai-pill" id="aiHudCost">$0.00</span>
+        <button class="ai-stop" id="btnStopAI">■ Stop</button>
+      </div>
 
       <div class="start-overlay" id="startOverlay">
         <div class="start-card">
@@ -39,7 +47,10 @@
     </div>
 
     <aside class="panel">
-      <div class="panel-title">Fit</div>
+      <button class="btn ai full" id="btnLiveAI">⚡ Live AI Try-On</button>
+      <div class="ai-key" id="aiKeyStatus">🔑 No API key set</div>
+
+      <div class="panel-title" style="margin-top:16px">Fit</div>
       <label class="ctl">Size <span class="val" id="scaleVal">1.00×</span>
         <input type="range" id="scale" min="0.7" max="1.6" step="0.01" value="1">
       </label>
@@ -66,6 +77,7 @@
   </footer>
 </div>
 
+<!-- Share modal -->
 <div class="modal" id="shareModal" hidden>
   <div class="modal-card">
     <button class="modal-close" id="shareClose" aria-label="Close">×</button>
@@ -81,6 +93,33 @@
     </label>
     <button class="btn ghost full" id="copyEmbed">Copy embed code</button>
     <p class="note">The embed already includes <code>allow="camera"</code>, so visitors can try-on straight from your page — like Kivicube embeds.</p>
+  </div>
+</div>
+
+<!-- Live AI (Decart) modal -->
+<div class="modal" id="aiModal" hidden>
+  <div class="modal-card">
+    <button class="modal-close" id="aiClose" aria-label="Close">×</button>
+    <h2>⚡ Live AI Try-On</h2>
+    <p class="note">True real-time AI try-on (Decart <b>Lucy VTON</b>): your webcam stream is re-rendered at ~30fps with the selected garment — the dress moves with you like in Kivicube.</p>
+    <label class="field">API key
+      <div class="copy-row">
+        <input id="aiKeyInput" type="password" placeholder="paste your Decart API key…" autocomplete="off">
+        <button class="btn primary" id="aiKeySave">Save</button>
+      </div>
+    </label>
+    <label class="field">Session limit (cost guard)
+      <select id="aiLimit">
+        <option value="15">15 seconds</option>
+        <option value="30" selected>30 seconds</option>
+        <option value="60">60 seconds</option>
+        <option value="120">120 seconds</option>
+      </select>
+    </label>
+    <div class="balance" id="aiBalance">Balance: —</div>
+    <p class="note">🎁 New Decart accounts get <b>free trial credits</b>. Usage is <b>$0.02 / second</b> (30s ≈ $0.60). <a href="https://platform.decart.ai/" target="_blank" rel="noopener">Get your free key →</a></p>
+    <p class="note">🔑 Your key is stored only in this browser (localStorage) and sent only to Decart. For a multi-user public site, put a token proxy in front instead.</p>
+    <button class="btn ghost full" id="aiKeyClear">Remove saved key</button>
   </div>
 </div>
 

@@ -145,3 +145,31 @@ textarea{width:100%;margin-top:7px;background:#0d0d16;border:1px solid var(--lin
 .status.err:hover{background:rgba(255,107,107,.15);border-color:rgba(255,107,107,.4)}
 .status{cursor:default}
 .status.ok, .status.load{cursor:default}
+
+/* ---------- Live AI (Decart) ---------- */
+#aiOut{position:absolute;inset:0;z-index:2;width:100%;height:100%;object-fit:contain;
+  background:#000;display:none}
+#aiOut.show{display:block}
+.ai-hud{position:absolute;z-index:6;top:14px;left:50%;transform:translateX(-50%);
+  display:none;gap:8px;align-items:center;background:rgba(10,10,18,.78);
+  border:1px solid var(--line2);border-radius:999px;padding:7px 10px;backdrop-filter:blur(8px)}
+.ai-hud.show{display:flex}
+.ai-pill{font-size:12.5px;color:var(--dim);font-variant-numeric:tabular-nums;
+  background:rgba(255,255,255,.07);padding:4px 10px;border-radius:999px}
+.ai-pill.live{color:#ffd27a;font-weight:700;letter-spacing:.06em;
+  background:rgba(255,180,84,.16);animation:pulse 1.4s infinite}
+.ai-stop{font-size:12.5px;font-weight:700;color:#fff;background:#e5484d;
+  padding:5px 14px;border-radius:999px;transition:.15s}
+.ai-stop:hover{filter:brightness(1.15)}
+.btn.ai{background:linear-gradient(120deg,#ffb454,#ff5c93);color:#1a1020;font-weight:800;
+  box-shadow:0 4px 18px rgba(255,92,147,.35);padding:12px 15px;font-size:14.5px}
+.btn.ai:hover{filter:brightness(1.08);transform:translateY(-1px)}
+.btn.ai.active{background:linear-gradient(120deg,#e5484d,#b31217);color:#fff}
+.ai-key{font-size:11.5px;color:var(--dim);text-align:center;margin-top:8px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ai-key.set{color:#8be0a5}
+.balance{font-size:13px;color:var(--text);background:rgba(139,92,255,.12);
+  border:1px solid rgba(139,92,255,.3);border-radius:10px;padding:9px 12px;margin-bottom:12px}
+select#aiLimit{width:100%;margin-top:7px;background:#0d0d16;border:1px solid var(--line);
+  border-radius:10px;color:var(--text);padding:10px 12px;font-size:13.5px}
+.note a{color:#b9a5ff}
